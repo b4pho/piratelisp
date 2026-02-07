@@ -50,7 +50,12 @@ typedef enum {
   LIST,
   SET,
   HASHMAP,
-  STRING
+  STRING,
+  INTEGER_PTR,
+  FLOATING_PTR,
+  CHARACTER_PTR,
+  TAG_PTR,
+  BOOLEAN_PTR
 } VariableType;
 
 typedef struct {
@@ -69,8 +74,6 @@ typedef struct {
   StackCell stack[STACK_SIZE];
   size_t sp; // stack pointer
   size_t fp; // frame pointer
-  size_t lp; // locals pointer
-  size_t gp; // globals pointer
   size_t ip; // instruction pointer
 } VM;
 
@@ -113,35 +116,87 @@ inline void vm_new_cell(VariableType type, Variable value, StackCell* cell) {
 
 void print_variable(StackCell cell) {
   char* type;
-  char* value;
+  char value[256];
   switch (cell.type) {
     case INTEGER:
       type = "INTEGER";
-      sprintf(value, "%" PRId64, cell.value);
+      sprintf(value, "%" PRId64, cell.value.integer);
       break;
     case FLOATING:
       type = "FLOATING";
-      sprintf(value, "%lf", cell.value);
+      sprintf(value, "%lf", cell.value.floating);
+      break;
+    case CHARACTER:
+      type = "CHARACTER";
+      sprintf(value, "%c", cell.value.character);
+      break;
+    case BOOLEAN:
+      type = "BOOLEAN";
+      printf(value, "%s", cell.value.boolean ? "true" : "false");
+      break;
+    case TAG:
+      type = "TAG";
+      sprintf(value, "%.8s", cell.value.tag);
+      break;
+    case INTEGER_PTR:
+    case FLOATING_PTR:
+    case CHARACTER_PTR:
+    case BOOLEAN_PTR:
+    case POINTER:
+      type = "POINTER";
+      sprintf(value, "%x", cell.value.integer); 
       break;
     default:
-      type = "UNKNOWN (yet!)";
-      value = "N/A";
+      type = "UNKNOWN";
+      sprintf(value, "?");
   }
-  printf("%s - %s", type, value);
+  printf("(%s) %s\n", type, value);
 }
 
 VM* vm_new() {
   VM* vm = malloc(sizeof(VM));
   vm->sp = 0;
   vm->fp = 0;
-  vm->lp = 0;
-  vm->gp = 0;
   return vm;
 }
 
 typedef int (*Function)(VM *vm, int arg_count);
 
+void vm_defer_primitive_pointer(VM* vm, StackCell* cell) {
+  switch (cell->type) {
+    case INTEGER_PTR:
+      cell->type = INTEGER;
+      cell->value = vm->stack[cell->value.integer].value;
+      break;
+    case FLOATING_PTR:
+      cell->type = FLOATING;
+      cell->value = vm->stack[cell->value.integer].value;
+      break;
+    case CHARACTER_PTR:
+      cell->type = CHARACTER;
+      cell->value = vm->stack[cell->value.integer].value;
+      break;
+    case TAG_PTR:
+      cell->type = TAG;
+      cell->value = vm->stack[cell->value.integer].value;
+      break;
+    case BOOLEAN_PTR:
+      cell->type = BOOLEAN;
+      cell->value = vm->stack[cell->value.integer].value;
+      break;
+  }
+}
+
+void vm_reverse(VM* vm, size_t count) {
+  for (size_t i = 1; i < count; i++) {
+    StackCell temp = vm->stack[vm->fp + 256 + vm->sp-i];
+    vm->stack[vm->fp + 256 + vm->sp - i] = vm->stack[vm->fp + 256 + vm->sp - (count - i + 1)];
+    vm->stack[vm->fp + 256 + vm->sp - (count - i + 1)] = temp;
+  }
+}
+
 void vm_push(VM* vm, StackCell cell) {
+  vm_defer_primitive_pointer(vm, &cell);
   vm->stack[vm->fp + 256 + vm->sp++] = cell;
 }
 
@@ -149,14 +204,12 @@ StackCell vm_pop(VM* vm) {
   return vm->stack[vm->fp + 256 + --(vm->sp)];
 }
 
-uint8_t vm_set_local(VM* vm, StackCell cell) {
-  vm->stack[vm->fp + vm->lp++] = cell;
-  return vm->lp - 1;
+void vm_set_local(VM* vm, StackCell cell, unsigned int index) {
+  vm->stack[vm->fp + index] = cell;
 }
 
-size_t vm_set_global(VM* vm, StackCell cell) {
-  vm->globals[vm->gp++] = cell;
-  return vm->gp - 1;
+void vm_set_global(VM* vm, StackCell cell, unsigned int index) {
+  vm->globals[index] = cell;
 }
 
 void vm_push_local(VM* vm, uint8_t index) {
@@ -275,13 +328,14 @@ int fn_rem(VM* vm, int argc) {
   if (argc != 2) {
     return -1;
   }
-  StackCell var = vm_pop(vm);
   StackCell var2 = vm_pop(vm);
+  StackCell var = vm_pop(vm);
   if (var.type != var2.type) {
     return -2;
   }
   switch (var.type) {
     case INTEGER:
+      // printf("%d = %d (%d)\n", var.value.integer, var2.value.integer, var.value.integer % var2.value.integer);
       var.value.integer %= var2.value.integer;
       break;
     default:
@@ -383,7 +437,6 @@ int fn_tan(VM* vm, int argc) {
   vm_push(vm, var);
   return 1;
 }
-
 
 int fn_asin(VM* vm, int argc) {
   if (argc != 1) {
@@ -729,25 +782,33 @@ int fn_not(VM* vm, int argc) {
 }
 
 int fn_setl(VM* vm, int argc) {
-  if (argc != 1) {
+  if (argc != 2) {
     return -1;
   }
   StackCell var = vm_pop(vm);
-  uint8_t index = vm_set_local(vm, var);
-  StackCell var2; vm_new_cell(INTEGER, (Variable) (int64_t) index, &var2);
-  vm_push(vm, var2);
-  return 1;
+  StackCell var2 = vm_pop(vm);
+  if (var2.type != INTEGER) {
+    return -2;
+  }
+  uint8_t index = (unsigned int) var2.value.integer;
+  vm_set_local(vm, var, index);
+  vm_new_cell(INTEGER, (Variable) (int64_t) index, &var2);
+  return 0;
 }
 
 int fn_setg(VM* vm, int argc) {
-  if (argc != 1) {
+  if (argc != 2) {
     return -1;
   }
   StackCell var = vm_pop(vm);
-  size_t index = vm_set_global(vm, var);
-  StackCell var2; vm_new_cell(INTEGER, (Variable) (int64_t) index, &var2);
-  vm_push(vm, var2);
-  return 1;
+  StackCell var2 = vm_pop(vm);
+  if (var2.type != INTEGER) {
+    return -2;
+  }
+  size_t index = (unsigned int) var2.value.integer;
+  vm_set_global(vm, var, index);
+  vm_new_cell(INTEGER, (Variable) (int64_t) index, &var2);
+  return 0;
 }
 
 int fn_pushl(VM* vm, int argc) {
@@ -875,6 +936,11 @@ int fn_jmpn(VM* vm, int argc) {
   return 0;
 }
 
+// int fn_exit(VM* vm, int argc) {
+//   // the exit command is only used to stop the execution but doesn't affect the vm state
+//   return 0;
+// }
+
 typedef enum {
   DEBUG,
   ADDITION,
@@ -914,7 +980,8 @@ typedef enum {
   JUMP,
   JUMP_IF_TRUE,      // 1 = TRUE
   JUMP_IF_FALSE,     // 0 = FALSE
-  JUMP_IF_NEGATIVE,  // -1 
+  JUMP_IF_NEGATIVE,  // -1
+  EXIT 
 } Opcode;
 
 Function nativeFn[MAX_NATIVE_FUNCTIONS] = {
@@ -1009,37 +1076,50 @@ int vm_native_call(VM* vm, size_t index, size_t arg_count) {
 
 ////////////////////////////////////////////////////////////a
 
-typedef enum {
-  GLOBAL,
-  LOCAL,
-  STACK
-} AssemblerOutputType;
+// typedef enum {xxxx
+//   GLOBAL,
+//   LOCAL,
+//   STACKss
+// } AssemblerOutputType;
 
-typedef struct {
-  AssemblerOutputType type;
-  size_t index;
-} AssemblerOutput;
+// typedef struct {
+//   AssemblerOutputType type;
+//   size_t index;
+// } AssemblerOutput;
 
 typedef struct {
   Opcode opcode;
-  AssemblerOutput output;
+  bool ignored_variables[2];
   StackCell variables[2];
 } AssemblerInstruction;
+
+void print_instruction(AssemblerInstruction instruction) {
+  printf("OPCODE %lu:\n\t", instruction.opcode);
+  print_variable(instruction.variables[0]);
+  printf("\t");
+  print_variable(instruction.variables[1]); 
+}
 
 VariableType variable_type_from_prefix(unsigned char ch) {
   VariableType type;
   switch (ch) {
     case '!':
-      type = INTEGER;
+      type = INTEGER_PTR;
       break;
     case '#':
-      type = FLOATING;
+      type = FLOATING_PTR;
       break;
     case '$':
       type = STRING;
       break;
+    case 'c':
+      type = CHARACTER_PTR;
+      break;
+    case 't':
+      type = TAG_PTR;
+      break;
     case 'b':
-      type = BOOLEAN;
+      type = BOOLEAN_PTR;
       break;
     default:
       type = POINTER;
@@ -1047,45 +1127,52 @@ VariableType variable_type_from_prefix(unsigned char ch) {
   return type;
 }
 
-void parse_value(const unsigned char* variable, StackCell* cell) {
-  int result;
-  printf("XXX: %s\n", variable);
+bool parse_value(const unsigned char* variable, StackCell* cell) {
+  int n;
+  unsigned int data_h;
   int64_t data_i;
-  result = sscanf(variable, "%" PRId64, &data_i);
-  if (result == 1) {
-    cell->value.integer = data_i;
-    return;
-  }
-
   double data_f;
-  result = sscanf(variable, "%lf", &data_f);
-  if (result == 1) {
-    cell->value.floating = data_f;
-    return;
+  if (sscanf(variable, "%" PRId64 "%n", &data_i, &n) == 1 && variable[n] == '\0') {
+    cell->type = INTEGER;
+    cell->value = (Variable) data_i;
+    // printf("(INT) %s %" PRId64 "\n", variable, data_i);
+    return true;
+  } else if (sscanf(variable, "%x%n", &data_h, &n) == 1 && variable[n] == '\0') {
+    cell->type = INTEGER;
+    cell->value = (Variable) (int64_t) data_h;
+    // printf("(HEX) %s %u\n", variable, data_h);
+    return true;
+  } else if (sscanf(variable, "%lf%n", &data_f, &n) == 1 && variable[n] == '\0') {
+    cell->type = FLOATING;
+    cell->value = (Variable) data_f;
+    // printf("(FLOAT) %s %lf\n", variable, data_f);
+    return true;
+  } else {
+    return false;
   }
-  printf("result %d\n", result);
 }
 
-void parse_variable(VM* vm, const unsigned char* variable, StackCell* cell) {
+bool parse_variable(VM* vm, const unsigned char* variable, StackCell* cell) {
   char type_char, scope_char;
   unsigned int index;
-  printf(">>> <%s>\n", variable);
   int result = sscanf(variable, "%c%c:%x", &type_char, &scope_char, &index);
-  if (result == 3) {
+  if (result == 3) { 
     cell->type = variable_type_from_prefix(type_char);
     switch (scope_char) {
       case 'l':
-        cell->value = vm->stack[vm->fp + index].value;
+        cell->value = (Variable) (int64_t) (vm->fp + index);
         break;
       case 'g':
-        cell->value = vm->globals[index].value;
+        cell->value = (Variable) (int64_t) index;
         break;
       default:
         // error?
+        return false;
     }
-    print_variable(*cell);
+    // print_variable(*cell);
+    return true;
   } else {
-    parse_value(variable, cell);
+    return parse_value(variable, cell);
   }
 }
 
@@ -1096,22 +1183,63 @@ void parse_command(VM* vm, const unsigned char* command, AssemblerInstruction* i
       if (i-start > 0) {
         unsigned char token[256] = {0};
         sprintf(token, "%.*s", i-start, command + start);
-        printf("token: %s %d\n", token, tokens_count);
+        // printf("token: %s %d\n", token, tokens_count);
         if (tokens_count == 0) {
           if (strcmp(token, "set-local") == 0) {
             instruction -> opcode = SET_LOCAL;
+          } else if (strcmp(token, "set-global") == 0) {
+            instruction -> opcode = SET_GLOBAL;
+          } else if (strcmp(token, "debug") == 0) {
+            instruction -> opcode = DEBUG;
+          } else if (strcmp(token, "add") == 0) {
+            instruction -> opcode = ADDITION;
+          } else if (strcmp(token, "sub") == 0) {
+            instruction -> opcode = SUBTRACTION;
+          } else if (strcmp(token, "mul") == 0) {
+            instruction -> opcode = MULTIPLICATION;
+          } else if (strcmp(token, "div") == 0) {
+            instruction -> opcode = DIVISION;
+          } else if (strcmp(token, "rem") == 0) {
+            instruction -> opcode = REMAINDER;
+          } else if (strcmp(token, "rad") == 0) {
+            instruction -> opcode = RADIANTS;
+          } else if (strcmp(token, "deg") == 0) {
+            instruction -> opcode = DEGREES;
+          } else if (strcmp(token, "sin") == 0) {
+            instruction -> opcode = SIN;
+          } else if (strcmp(token, "cos") == 0) {
+            instruction -> opcode = COS;
+          } else if (strcmp(token, "tan") == 0) {
+            instruction -> opcode = TAN;
+          } else if (strcmp(token, "cmp") == 0) {
+            instruction -> opcode = COMPARE;
+          } else if (strcmp(token, "floor") == 0) {
+            instruction -> opcode = FLOOR;
+          } else if (strcmp(token, "sqrt") == 0) {
+            instruction -> opcode = SQUARE_ROOT;
+          } else if (strcmp(token, "jmp") == 0) {
+            instruction -> opcode = JUMP;
+          } else if (strcmp(token, "jmpf") == 0) {
+            instruction -> opcode = JUMP_IF_FALSE;
+          } else if (strcmp(token, "jmpt") == 0) {
+            instruction -> opcode = JUMP_IF_TRUE;
+          } else if (strcmp(token, "jmpn") == 0) {
+            instruction -> opcode = JUMP_IF_NEGATIVE;
+          } else if (strcmp(token, "exit") == 0) {
+            instruction -> opcode = EXIT;
           }
           tokens_count++;
         } else {
-          StackCell variable;
-          parse_variable(vm, token, &variable);
-          printf("%s > \n", token);
-
+          if (strcmp(token, "_") == 0) {
+            instruction -> ignored_variables[tokens_count - 1] = true;  
+          } else {
+            StackCell variable;
+            bool success = parse_variable(vm, token, &variable);
+            if (success) {
+                instruction -> variables[tokens_count - 1] = variable;
+            }
+          }
           tokens_count++;
-          //instruction->variables[tokens_count - 2].type
-          // TODO: add var type and value... somehow parse the string perhaps?
-          //instruction -> variables[tokens_count - 1].type = varType;
-          //instruction -> variables[tokens_count - 1].value = varValue;
         }
       }
       start = i + 1;
@@ -1119,14 +1247,178 @@ void parse_command(VM* vm, const unsigned char* command, AssemblerInstruction* i
   }
 }
 
-void exec_command(VM* vm, const unsigned char* command) {
-  AssemblerInstruction instruction;
-  parse_command(vm, command, &instruction);
-  switch (instruction.opcode) {
-    case SET_LOCAL:
-      break;
-    default:
+void set_instruction(VM* vm, AssemblerInstruction* instructions, size_t index, const unsigned char* command) {
+  for (int i = 0; i < 2; i++) {
+    instructions[index].ignored_variables[i] = false;
+    instructions[index].variables[i].type = POINTER;
+    instructions[index].variables[i].value = (Variable) NULL;
   }
+  parse_command(vm, command, &instructions[index]);
+}
+
+void exec_instructions(VM* vm, AssemblerInstruction* instructions, size_t instructions_count) {
+  bool is_running = true;
+  vm->ip = 0;
+  while (is_running) {
+      if (vm->ip >= instructions_count) {
+        break;
+      }
+      AssemblerInstruction instruction = instructions[vm->ip++];
+      // print_instruction(instruction);
+      switch (instruction.opcode) {
+        case EXIT:
+          is_running = false;
+          break;
+        case SET_LOCAL:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          if (!instruction.ignored_variables[1])
+            vm_push(vm, instruction.variables[1]);
+          if (!instruction.ignored_variables[0] && instruction.ignored_variables[1]) {
+            vm_reverse(vm, 2); 
+          }
+          vm_native_call(vm, SET_LOCAL, 2);
+          break;
+        case SET_GLOBAL:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          if (!instruction.ignored_variables[1])
+            vm_push(vm, instruction.variables[1]);
+          vm_native_call(vm, SET_GLOBAL, 2);
+          break;
+        case DEBUG:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          vm_native_call(vm, DEBUG, 1);
+          break;
+        case ADDITION:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          if (!instruction.ignored_variables[1])
+            vm_push(vm, instruction.variables[1]);
+          vm_native_call(vm, ADDITION, 2);
+          break;
+        case SUBTRACTION:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          if (!instruction.ignored_variables[1])
+            vm_push(vm, instruction.variables[1]);
+          vm_native_call(vm, SUBTRACTION, 2);
+          break;
+        case MULTIPLICATION:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          if (!instruction.ignored_variables[1])
+            vm_push(vm, instruction.variables[1]);
+          vm_native_call(vm, MULTIPLICATION, 2);
+          break;
+        case DIVISION:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          if (!instruction.ignored_variables[1])
+            vm_push(vm, instruction.variables[1]);
+          vm_native_call(vm, DIVISION, 2);
+          break;
+        case REMAINDER:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          if (!instruction.ignored_variables[1])
+            vm_push(vm, instruction.variables[1]);
+          vm_native_call(vm, REMAINDER, 2);
+          break;
+        case RADIANTS:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          vm_native_call(vm, RADIANTS, 1);
+          break;
+        case DEGREES:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          vm_native_call(vm, DEGREES, 1);
+          break;
+        case SIN:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          vm_native_call(vm, SIN, 1);
+          break;
+        case COS:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          vm_native_call(vm, COS, 1);
+          break;
+        case TAN:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          vm_native_call(vm, TAN, 1);
+          break;
+        case JUMP:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          vm_native_call(vm, JUMP, 1);
+          break;
+        case JUMP_IF_FALSE:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          if (!instruction.ignored_variables[1])
+            vm_push(vm, instruction.variables[1]);
+          if (!instruction.ignored_variables[0] && instruction.ignored_variables[1]) {
+            vm_reverse(vm, 2); 
+          }
+          vm_native_call(vm, JUMP_IF_FALSE, 2);
+          break;
+        case JUMP_IF_TRUE:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          if (!instruction.ignored_variables[1])
+            vm_push(vm, instruction.variables[1]);
+          if (!instruction.ignored_variables[0] && instruction.ignored_variables[1]) {
+            vm_reverse(vm, 2); 
+          }
+          vm_native_call(vm, JUMP_IF_TRUE, 2);
+          break;
+        case JUMP_IF_NEGATIVE:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          if (!instruction.ignored_variables[1])
+            vm_push(vm, instruction.variables[1]);
+          if (!instruction.ignored_variables[0] && instruction.ignored_variables[1]) {
+            vm_reverse(vm, 2); 
+          }
+          vm_native_call(vm, JUMP_IF_NEGATIVE, 2);
+          break;
+        case COMPARE:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          if (!instruction.ignored_variables[1])
+            vm_push(vm, instruction.variables[1]);
+          if (!instruction.ignored_variables[0] && instruction.ignored_variables[1]) {
+            vm_reverse(vm, 2); 
+          }
+          vm_native_call(vm, COMPARE, 2);
+          break;
+        case FLOOR:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          vm_native_call(vm, FLOOR, 1);
+          break;
+        case CEIL:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          vm_native_call(vm, CEIL, 1);
+          break;
+        case ROUND:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          vm_native_call(vm, ROUND, 1);
+          break;
+        case SQUARE_ROOT:
+          if (!instruction.ignored_variables[0])
+            vm_push(vm, instruction.variables[0]);
+          vm_native_call(vm, SQUARE_ROOT, 1);
+          break;
+        default:
+      }
+    }
 }
 
 ////////////////////////////////////////////////////////////
